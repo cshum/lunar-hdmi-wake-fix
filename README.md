@@ -1,66 +1,71 @@
 # lunar-hdmi-wake-fix
 
-Fix and safety net for [Lunar](https://lunar.fyi/) DDC/CI brightness and volume control over Apple Silicon HDMI (tested on MacBook Pro M2 Pro + HDMI-only LG ULTRAFINE).
+Fix and safety net for [Lunar](https://lunar.fyi/) DDC/CI brightness and volume control over Apple Silicon HDMI (tested on MacBook Pro M2 Pro + HDMI-only LG UltraFine).
 
 ## Root Cause
 
 On Apple Silicon HDMI links, enabling Lunar's built-in wake/responsiveness automation (`detectResponsiveness`, `autoRestartOnFailedDDC`, `delayDDCAfterWake`, `reapplyValuesAfterWake`):
-1. Poisons the HDMI DDC/I²C channel ~15s after display wake (channel is alive at `+8s`, then dies when `waitAfterWakeSeconds` triggers).
+1. Poisons the HDMI DDC/I²C channel ~15s after display wake (channel is alive at `+8s`, then drops when `waitAfterWakeSeconds` triggers).
 2. Causes periodic overnight hang dumps (`/tmp/Lunar_*.sample.txt`) and repeated Lunar restarts while the display is asleep.
 
 Disabling those four settings eliminates the post-wake DDC drop on this link (the monitor retains its own backlight across sleep).
 
-## What This Repo Installs
-
-1. **Lunar preferences** (applied while Lunar is quit):
-   - `detectResponsiveness = false`
-   - `autoRestartOnFailedDDC = false`
-   - `delayDDCAfterWake = false`
-   - `reapplyValuesAfterWake = false`
-2. **Hardened wake guard** (`bin/lunar-ddc-wake-guard.sh` → `~/.local/bin/lunar-ddc-wake-guard.sh`):
-   - Atomic lockdir (`mkdir` + stale-PID recovery) so `sleepwatcher` and the display watcher never race or kill each other's Lunar restarts.
-   - Queries macOS CoreGraphics (`CGGetOnlineDisplayList` / `CGDisplayIsAsleep`) directly via `/usr/bin/python3` — works even when Lunar is wedged and aborts cleanly if the external display goes back to sleep.
-   - Wraps every Lunar CLI call in `/usr/bin/timeout 10`; jumps straight to `restart_app` (SIGTERM → SIGKILL) on `HANG`.
-   - Read-only DDC probes with strict integer validation (`0..100`) and automatic log rotation (500 lines).
-3. **Display-wake watcher** (`bin/lunar-ddc-watch.sh` → `~/.local/bin/lunar-ddc-watch.sh` + LaunchAgent `com.cshum.lunar-ddc-watch`):
-   - Streams Lunar's `kCGSDisplayDidWake` notifications (covers screen lock/unlock and display sleep/wake).
-   - Ignores `log stream`'s startup header, parses embedded event timestamps to discard stale pipe-buffered lines (`>10s`), debounces by event time (`10s`), and runs the wake guard asynchronously so the reader never stalls.
-4. **System-wake hook** (`hooks/wakeup` → `~/.wakeup` via Homebrew `sleepwatcher`).
-
-## Install
+## Install (Homebrew — Recommended)
 
 ```bash
-./install.sh
+brew install cshum/tap/lunar-hdmi-wake-fix
+lunar-hdmi-wake-fix setup
 ```
 
-To re-link scripts and reload the LaunchAgent without restarting Lunar or touching prefs:
+`lunar-hdmi-wake-fix setup` handles the steps Homebrew's sandbox cannot touch during `brew install`:
+1. Applies the HDMI-safe Lunar preferences (quits Lunar, writes `defaults`, relaunches).
+2. Wires `~/.wakeup` (backing up any existing custom `~/.wakeup`) and starts `sleepwatcher`.
+3. Starts the background display-wake watcher (`brew services start lunar-hdmi-wake-fix`).
+
+Pass `--skip-lunar-prefs` to skip modifying/restarting Lunar, or `--skip-sleepwatcher` to skip `sleepwatcher`.
+
+### Install from source (without Homebrew)
 
 ```bash
-./install.sh --skip-lunar-prefs
+git clone https://github.com/cshum/lunar-hdmi-wake-fix.git ~/Developer/lunar-hdmi-wake-fix
+~/Developer/lunar-hdmi-wake-fix/install.sh
 ```
 
-## Verify & Operate
+## Usage
 
 ```bash
-# Watch wake events & guard checks
+# Check Lunar prefs, CoreGraphics display state, live DDC brightness/volume, services, and recent logs
+lunar-hdmi-wake-fix status
+
+# Run a controlled 15s display standby/wake test
+lunar-hdmi-wake-fix test
+
+# Run the recovery ladder immediately
+lunar-hdmi-wake-fix repair
+
+# Watch live wake-guard logs
 tail -f ~/Library/Logs/lunar-ddc-wake-guard.log
-
-# Check live DDC brightness & volume
-timeout 10 ~/.local/bin/lunar ddc external BRIGHTNESS read
-timeout 10 ~/.local/bin/lunar ddc external 0x62 read
-
-# Run a controlled display standby/wake test
-pmset displaysleepnow; sleep 15; caffeinate -u -t 2
-
-# Manual recovery run
-~/.local/bin/lunar-ddc-wake-guard.sh
-
-# Check LaunchAgent status
-launchctl print gui/$(id -u)/com.cshum.lunar-ddc-watch | head -8
 ```
+
+## What's Inside
+
+- **`bin/lunar-hdmi-wake-fix`** — CLI entrypoint (`setup`, `status`, `repair`, `test`, `uninstall`).
+- **`bin/lunar-ddc-wake-guard.sh`** — Safety-net recovery ladder:
+  - Atomic lockdir (`mkdir` + stale-PID cleanup) so `sleepwatcher` and the display watcher never collide.
+  - Direct macOS CoreGraphics check (`CGGetOnlineDisplayList` / `CGDisplayIsAsleep` via `/usr/bin/python3`) — never hangs when Lunar is wedged and aborts cleanly if the display goes back to sleep.
+  - Wraps every Lunar CLI call in `/usr/bin/timeout 10` (with fallback to `/Applications/Lunar.app/Contents/MacOS/Lunar @` if Lunar's CLI isn't installed); skips straight to `restart_app` (SIGTERM → SIGKILL) on `HANG`.
+  - Read-only DDC probes with strict integer validation (`0..100`) and automatic log rotation (500 lines).
+- **`bin/lunar-ddc-watch.sh`** — Event-driven display-wake watcher streaming Lunar's `kCGSDisplayDidWake` log lines (covers screen lock/unlock and display sleep/wake). Drops `log stream`'s header and stale pipe-buffered lines (`>10s`), debounces by event timestamp, and spawns the guard asynchronously so the reader never stalls.
 
 ## Uninstall
 
 ```bash
-./uninstall.sh
+lunar-hdmi-wake-fix uninstall
+brew uninstall lunar-hdmi-wake-fix
 ```
+
+(To also stop `sleepwatcher`: `brew services stop sleepwatcher`.)
+
+## License
+
+MIT

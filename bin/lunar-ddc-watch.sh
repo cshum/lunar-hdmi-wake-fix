@@ -9,6 +9,16 @@
 set -u
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SCRIPT_DIR/lunar-ddc-wake-guard.sh" ]; then
+  GUARD="$SCRIPT_DIR/lunar-ddc-wake-guard.sh"
+elif [ -x "$HOME/.local/bin/lunar-ddc-wake-guard.sh" ]; then
+  GUARD="$HOME/.local/bin/lunar-ddc-wake-guard.sh"
+else
+  echo "error: lunar-ddc-wake-guard.sh not found" >&2
+  exit 1
+fi
+
 LOG="$HOME/Library/Logs/lunar-ddc-wake-guard.log"
 STAMP="$HOME/Library/Logs/.lunar-ddc-watch.last"
 DEBOUNCE=10  # seconds between distinct wake events
@@ -43,5 +53,5 @@ while IFS= read -r line; do
 
   printf '%s' "$event_ts" >"$STAMP"
   printf '%s [watcher] display wake seen\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" >>"$LOG"
-  SOURCE=watcher SETTLE=6 "$HOME/.local/bin/lunar-ddc-wake-guard.sh" </dev/null >/dev/null 2>&1 &
+  SOURCE=watcher SETTLE=6 "$GUARD" </dev/null >/dev/null 2>&1 &
 done

@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# CLI for lunar-hdmi-wake-fix: setup, status, repair, test, uninstall.
+
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+VERSION="1.0.0"
+LIBEXEC_DIR=""
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ -n "$LIBEXEC_DIR" ] && [ -d "$LIBEXEC_DIR" ]; then
+  GUARD="$LIBEXEC_DIR/lunar-ddc-wake-guard.sh"
+  WATCHER="$LIBEXEC_DIR/lunar-ddc-watch.sh"
+else
+  GUARD="$SCRIPT_DIR/lunar-ddc-wake-guard.sh"
+  WATCHER="$SCRIPT_DIR/lunar-ddc-watch.sh"
+fi
+
+LOG="$HOME/Library/Logs/lunar-ddc-wake-guard.log"
+WAKEUP_FILE="$HOME/.wakeup"
+WAKEUP_MARKER="# managed-by: lunar-hdmi-wake-fix"
+LEGACY_PLIST_LABEL="com.cshum.lunar-ddc-watch"
+LEGACY_PLIST_DST="$HOME/Library/LaunchAgents/${LEGACY_PLIST_LABEL}.plist"
+UID_NUM="$(id -u)"
+
+find_lunar_cmd() {
+  if [ -n "${LUNAR_BIN:-}" ] && [ -x "$LUNAR_BIN" ]; then
+    LUNAR_CMD=("$LUNAR_BIN")
+  elif [ -x "$HOME/.local/bin/lunar" ]; then
+    LUNAR_CMD=("$HOME/.local/bin/lunar")
+  elif command -v lunar >/dev/null 2>&1; then
+    LUNAR_CMD=("$(command -v lunar)")
+  elif [ -x "/Applications/Lunar.app/Contents/MacOS/Lunar" ]; then
+    LUNAR_CMD=("/Applications/Lunar.app/Contents/MacOS/Lunar" "@")
+  else
+    return 1
+  fi
+}
+
+is_brew_installed() {
+  command -v brew >/dev/null 2>&1 && brew list --formula lunar-hdmi-wake-fix >/dev/null 2>&1
+}
+
+external_display_state() {
+  /usr/bin/python3 -c '
+import ctypes
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cg.CGGetOnlineDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+cg.CGDisplayIsBuiltin.argtypes = [ctypes.c_uint32]
+cg.CGDisplayIsBuiltin.restype = ctypes.c_bool
+cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+cg.CGDisplayIsAsleep.restype = ctypes.c_bool
+buf = (ctypes.c_uint32 * 16)()
+cnt = ctypes.c_uint32(0)
+if cg.CGGetOnlineDisplayList(16, buf, ctypes.byref(cnt)) != 0:
+    print("unknown")
+    raise SystemExit(0)
+ext = [buf[i] for i in range(cnt.value) if not cg.CGDisplayIsBuiltin(buf[i])]
+if not ext:
+    print("none")
+elif any(not cg.CGDisplayIsAsleep(d) for d in ext):
+    print("awake")
+else:
+    print("asleep")
+' 2>/dev/null || printf 'unknown'
+}
+
+usage() {
+  cat <<EOF
+lunar-hdmi-wake-fix ${VERSION}
+
+Usage:
+  lunar-hdmi-wake-fix setup [--skip-lunar-prefs] [--skip-sleepwatcher]
+  lunar-hdmi-wake-fix status
+  lunar-hdmi-wake-fix repair
+  lunar-hdmi-wake-fix test [sleep_seconds]
+  lunar-hdmi-wake-fix uninstall
+  lunar-hdmi-wake-fix --version
+  lunar-hdmi-wake-fix --help
+
+Commands:
+  setup      Apply HDMI-safe Lunar prefs, wire ~/.wakeup, start watcher & sleepwatcher
+  status     Show Lunar prefs, display state, live DDC read, service status, recent logs
+  repair     Run the wake guard immediately (SETTLE=0)
+  test       Run a controlled display standby/wake test (default: 15s sleep)
+  uninstall  Stop services, remove managed ~/.wakeup hook and lock files
+EOF
+}
+
+cmd_setup() {
+  local skip_lunar_prefs=0
+  local skip_sleepwatcher=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --skip-lunar-prefs) skip_lunar_prefs=1 ;;
+      --skip-sleepwatcher) skip_sleepwatcher=1 ;;
+      -h|--help) usage; return 0 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+    shift
+  done
+
+  mkdir -p "$HOME/Library/Logs"
+
+  # 1. Apply HDMI-safe Lunar prefs (quit -> write -> relaunch)
+  if [ "$skip_lunar_prefs" -eq 0 ]; then
+    if [ -d "/Applications/Lunar.app" ]; then
+      echo "Applying HDMI-safe Lunar preferences..."
+      osascript -e 'tell application "Lunar" to quit' 2>/dev/null || true
+      sleep 3
+      pkill -9 -f '/Applications/Lunar.app/Contents/MacOS/Lunar' 2>/dev/null || true
+      sleep 1
+      defaults write fyi.lunar.Lunar detectResponsiveness   -bool false
+      defaults write fyi.lunar.Lunar autoRestartOnFailedDDC -bool false
+      defaults write fyi.lunar.Lunar delayDDCAfterWake      -bool false
+      defaults write fyi.lunar.Lunar reapplyValuesAfterWake -bool false
+      open -a Lunar
+      echo "  Relaunched Lunar with HDMI-safe wake prefs."
+    else
+      echo "Warning: /Applications/Lunar.app not found; skipping Lunar prefs." >&2
+    fi
+  fi
+
+  # 2. Wire ~/.wakeup (back up any unmanaged existing hook)
+  if [ -e "$WAKEUP_FILE" ] || [ -L "$WAKEUP_FILE" ]; then
+    if [ -f "$WAKEUP_FILE" ] && grep -qF "$WAKEUP_MARKER" "$WAKEUP_FILE" 2>/dev/null; then
+      rm -f "$WAKEUP_FILE"
+    elif [ -L "$WAKEUP_FILE" ]; then
+      local target
+      target="$(readlink "$WAKEUP_FILE" || true)"
+      case "$target" in
+        *lunar-hdmi-wake-fix*) rm -f "$WAKEUP_FILE" ;;
+        *)
+          local backup="${WAKEUP_FILE}.bak.$(date '+%Y%m%d%H%M%S')"
+          mv "$WAKEUP_FILE" "$backup"
+          echo "  Backed up existing ~/.wakeup symlink -> $backup"
+          ;;
+      esac
+    else
+      local backup="${WAKEUP_FILE}.bak.$(date '+%Y%m%d%H%M%S')"
+      mv "$WAKEUP_FILE" "$backup"
+      echo "  Backed up existing ~/.wakeup -> $backup"
+    fi
+  fi
+
+  cat >"$WAKEUP_FILE" <<EOF
+#!/bin/bash
+${WAKEUP_MARKER}
+# sleepwatcher system-wake hook
+exec env SOURCE=sleepwatcher "${GUARD}"
+EOF
+  chmod +x "$WAKEUP_FILE"
+  echo "  Installed ~/.wakeup -> ${GUARD}"
+
+  # 3. Start sleepwatcher
+  if [ "$skip_sleepwatcher" -eq 0 ]; then
+    if command -v brew >/dev/null 2>&1; then
+      if ! brew list sleepwatcher >/dev/null 2>&1; then
+        echo "  Installing sleepwatcher via Homebrew..."
+        brew install sleepwatcher
+      fi
+      brew services restart sleepwatcher >/dev/null 2>&1 || brew services start sleepwatcher
+      echo "  Started brew service: sleepwatcher"
+    else
+      echo "Warning: Homebrew not found; skipping sleepwatcher." >&2
+    fi
+  fi
+
+  # 4. Start display-wake watcher
+  if is_brew_installed; then
+    # Remove any legacy manual LaunchAgent to prevent duplicate watchers
+    if [ -f "$LEGACY_PLIST_DST" ]; then
+      launchctl bootout "gui/${UID_NUM}/${LEGACY_PLIST_LABEL}" 2>/dev/null || true
+      rm -f "$LEGACY_PLIST_DST"
+      echo "  Removed legacy LaunchAgent: ${LEGACY_PLIST_LABEL}"
+    fi
+    brew services restart lunar-hdmi-wake-fix
+    echo "  Started brew service: lunar-hdmi-wake-fix"
+  else
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat >"$LEGACY_PLIST_DST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${LEGACY_PLIST_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>${WATCHER}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>${HOME}/Library/Logs/lunar-ddc-watch.out</string>
+	<key>StandardErrorPath</key>
+	<string>${HOME}/Library/Logs/lunar-ddc-watch.out</string>
+</dict>
+</plist>
+EOF
+    plutil -lint "$LEGACY_PLIST_DST" >/dev/null
+    launchctl bootout "gui/${UID_NUM}/${LEGACY_PLIST_LABEL}" 2>/dev/null || true
+    sleep 1
+    launchctl bootstrap "gui/${UID_NUM}" "$LEGACY_PLIST_DST"
+    echo "  Loaded LaunchAgent: ${LEGACY_PLIST_LABEL}"
+  fi
+
+  echo "Setup complete. Run 'lunar-hdmi-wake-fix status' to verify."
+}
+
+cmd_status() {
+  echo "=== Lunar ==="
+  if [ -f "/Applications/Lunar.app/Contents/Info.plist" ]; then
+    echo "Version: $(defaults read /Applications/Lunar.app/Contents/Info.plist CFBundleShortVersionString 2>/dev/null || echo unknown)"
+  else
+    echo "Version: not installed"
+  fi
+  local pid
+  pid="$(pgrep -f '/Applications/Lunar.app/Contents/MacOS/Lunar' 2>/dev/null | head -n 1 || true)"
+  echo "PID:     ${pid:-not running}"
+
+  echo ""
+  echo "=== Lunar Wake Prefs ==="
+  for key in detectResponsiveness autoRestartOnFailedDDC delayDDCAfterWake reapplyValuesAfterWake; do
+    local val
+    val="$(defaults read fyi.lunar.Lunar "$key" 2>/dev/null || echo unset)"
+    printf "  %-24s %s\n" "$key:" "$val"
+  done
+
+  echo ""
+  echo "=== External Display & Live DDC ==="
+  echo "CoreGraphics state: $(external_display_state)"
+  if find_lunar_cmd; then
+    local b v
+    b="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" BRIGHTNESS read 2>&1 || true)"
+    v="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" 0x62 read 2>&1 || true)"
+    echo "Brightness (DDC):   $b"
+    echo "Volume (DDC 0x62):  $v"
+  else
+    echo "Lunar CLI not found"
+  fi
+
+  echo ""
+  echo "=== Services ==="
+  if command -v brew >/dev/null 2>&1; then
+    brew services list | grep -E "^(Name|lunar-hdmi-wake-fix|sleepwatcher)\b" || true
+  fi
+  if launchctl print "gui/${UID_NUM}/${LEGACY_PLIST_LABEL}" >/dev/null 2>&1; then
+    echo "Legacy LaunchAgent: ${LEGACY_PLIST_LABEL} (loaded)"
+  fi
+  if [ -f "$WAKEUP_FILE" ]; then
+    echo "Wakeup hook:        ${WAKEUP_FILE} (present)"
+  else
+    echo "Wakeup hook:        missing"
+  fi
+
+  echo ""
+  echo "=== Recent Guard Log (${LOG}) ==="
+  if [ -f "$LOG" ]; then
+    tail -n 8 "$LOG"
+  else
+    echo "(no log yet)"
+  fi
+}
+
+cmd_repair() {
+  echo "Running wake guard immediately (SETTLE=0)..."
+  SETTLE=0 SOURCE=manual "$GUARD"
+  tail -n 5 "$LOG" 2>/dev/null || true
+}
+
+cmd_test() {
+  local sleep_secs="${1:-15}"
+  if ! find_lunar_cmd; then
+    echo "error: Lunar CLI not found" >&2
+    exit 1
+  fi
+  local pre_pid pre_b pre_v
+  pre_pid="$(pgrep -f '/Applications/Lunar.app/Contents/MacOS/Lunar' 2>/dev/null | head -n 1 || true)"
+  pre_b="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" BRIGHTNESS read 2>&1 || true)"
+  pre_v="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" 0x62 read 2>&1 || true)"
+  echo "Pre-sleep  (pid=${pre_pid:-none}): brightness=${pre_b} volume=${pre_v}"
+  echo "Sleeping display for ${sleep_secs}s..."
+  pmset displaysleepnow
+  sleep "$sleep_secs"
+  echo "Waking display..."
+  caffeinate -u -t 2
+  sleep 8
+  local b8 v8 b25 v25 post_pid
+  b8="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" BRIGHTNESS read 2>&1 || true)"
+  v8="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" 0x62 read 2>&1 || true)"
+  echo "+8s        : brightness=${b8} volume=${v8}"
+  sleep 17
+  post_pid="$(pgrep -f '/Applications/Lunar.app/Contents/MacOS/Lunar' 2>/dev/null | head -n 1 || true)"
+  b25="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" BRIGHTNESS read 2>&1 || true)"
+  v25="$(/usr/bin/timeout 10 "${LUNAR_CMD[@]}" ddc "${LUNAR_TARGET:-external}" 0x62 read 2>&1 || true)"
+  echo "+25s       (pid=${post_pid:-none}): brightness=${b25} volume=${v25}"
+}
+
+cmd_uninstall() {
+  if is_brew_installed; then
+    brew services stop lunar-hdmi-wake-fix 2>/dev/null || true
+    echo "Stopped brew service: lunar-hdmi-wake-fix"
+  fi
+  if [ -f "$LEGACY_PLIST_DST" ]; then
+    launchctl bootout "gui/${UID_NUM}/${LEGACY_PLIST_LABEL}" 2>/dev/null || true
+    rm -f "$LEGACY_PLIST_DST"
+    echo "Removed LaunchAgent: ${LEGACY_PLIST_DST}"
+  fi
+  if [ -f "$WAKEUP_FILE" ] && grep -qF "$WAKEUP_MARKER" "$WAKEUP_FILE" 2>/dev/null; then
+    rm -f "$WAKEUP_FILE"
+    echo "Removed managed ~/.wakeup"
+  elif [ -L "$WAKEUP_FILE" ]; then
+    local target
+    target="$(readlink "$WAKEUP_FILE" || true)"
+    case "$target" in
+      *lunar-hdmi-wake-fix*)
+        rm -f "$WAKEUP_FILE"
+        echo "Removed ~/.wakeup symlink"
+        ;;
+    esac
+  fi
+  rm -rf "$HOME/Library/Logs/.lunar-ddc-wake-guard.lock" "$HOME/Library/Logs/.lunar-ddc-watch.last"
+  echo "Done. (sleepwatcher and Lunar prefs were left untouched; stop with: brew services stop sleepwatcher)"
+}
+
+case "${1:-}" in
+  setup)     shift; cmd_setup "$@" ;;
+  status)    shift; cmd_status "$@" ;;
+  repair)    shift; cmd_repair "$@" ;;
+  test)      shift; cmd_test "$@" ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  -v|--version|version) echo "lunar-hdmi-wake-fix ${VERSION}" ;;
+  -h|--help|help|"")    usage ;;
+  *) echo "Unknown command: $1" >&2; usage >&2; exit 1 ;;
+esac

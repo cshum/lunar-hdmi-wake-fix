@@ -1,3 +1,0 @@
-#!/bin/bash
-# sleepwatcher wake hook
-exec env SOURCE=sleepwatcher "$HOME/.local/bin/lunar-ddc-wake-guard.sh"

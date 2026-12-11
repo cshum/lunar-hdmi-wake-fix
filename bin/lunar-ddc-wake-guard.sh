@@ -1,7 +1,7 @@
 #!/bin/bash
 # Repair Lunar's DDC channel after a display/system wake.
 #
-# Safety net for the HDMI-only LG ULTRAFINE:
+# Safety net for HDMI-only external monitors on Apple Silicon:
 # - Uses an atomic lockdir so sleepwatcher (~/.wakeup) and lunar-ddc-watch.sh
 #   cannot race or kill each other's Lunar restarts.
 # - Uses CoreGraphics (without calling Lunar CLI) to verify an external display
@@ -13,10 +13,9 @@
 set -u
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-LUNAR="$HOME/.local/bin/lunar"
 LOG="$HOME/Library/Logs/lunar-ddc-wake-guard.log"
 LOCKDIR="$HOME/Library/Logs/.lunar-ddc-wake-guard.lock"
-TARGET="external"
+TARGET="${LUNAR_TARGET:-external}"
 SETTLE="${SETTLE:-10}"   # seconds to let the display finish re-negotiating
 SOURCE="${SOURCE:-manual}"
 TMO=10                   # per-CLI-call ceiling; hitting it = app wedged
@@ -38,13 +37,27 @@ rotate_log() {
   fi
 }
 
+# Locate Lunar CLI or fall back directly to Lunar.app's built-in CLI entrypoint.
+if [ -n "${LUNAR_BIN:-}" ] && [ -x "$LUNAR_BIN" ]; then
+  LUNAR_CMD=("$LUNAR_BIN")
+elif [ -x "$HOME/.local/bin/lunar" ]; then
+  LUNAR_CMD=("$HOME/.local/bin/lunar")
+elif command -v lunar >/dev/null 2>&1; then
+  LUNAR_CMD=("$(command -v lunar)")
+elif [ -x "/Applications/Lunar.app/Contents/MacOS/Lunar" ]; then
+  LUNAR_CMD=("/Applications/Lunar.app/Contents/MacOS/Lunar" "@")
+else
+  log "error: Lunar CLI and /Applications/Lunar.app not found"
+  exit 1
+fi
+
 acquire_lock() {
   if mkdir "$LOCKDIR" 2>/dev/null; then
     printf '%s\n' "$$" >"$LOCKDIR/pid"
     return 0
   fi
 
-  # Check if existing lock owner is stale (dead PID or lock older than 5 min)
+  # Check if existing lock owner is stale (dead PID)
   local old_pid=""
   [ -f "$LOCKDIR/pid" ] && old_pid="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
   if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
@@ -125,7 +138,7 @@ require_external_awake() {
 # Prints integer brightness (0-100), "HANG" on timeout, or nothing on error.
 read_brightness() {
   local out rc trimmed
-  out="$(/usr/bin/timeout "$TMO" "$LUNAR" ddc "$TARGET" BRIGHTNESS read 2>&1)"
+  out="$(/usr/bin/timeout "$TMO" "${LUNAR_CMD[@]}" ddc "$TARGET" BRIGHTNESS read 2>&1)"
   rc=$?
   if [ "$rc" -eq 124 ]; then
     printf 'HANG'
@@ -196,7 +209,7 @@ if [ "$value" = "HANG" ]; then
 else
   # 1. Cheap: refresh display list / restart DDC detection.
   require_external_awake
-  /usr/bin/timeout "$TMO" "$LUNAR" refresh-displays >/dev/null 2>&1
+  /usr/bin/timeout "$TMO" "${LUNAR_CMD[@]}" refresh-displays >/dev/null 2>&1
   sleep 3
   require_external_awake
   value="$(probe 2)"
@@ -220,9 +233,9 @@ fi
 # 3. Last resort: force macOS to tear down and re-create the display pipeline.
 require_external_awake
 log "channel still dead after restart, reconnecting display"
-/usr/bin/timeout "$TMO" "$LUNAR" disconnect "$TARGET" >/dev/null 2>&1
+/usr/bin/timeout "$TMO" "${LUNAR_CMD[@]}" disconnect "$TARGET" >/dev/null 2>&1
 sleep 4
-/usr/bin/timeout "$TMO" "$LUNAR" connect "$TARGET" >/dev/null 2>&1
+/usr/bin/timeout "$TMO" "${LUNAR_CMD[@]}" connect "$TARGET" >/dev/null 2>&1
 sleep 8
 
 require_external_awake
